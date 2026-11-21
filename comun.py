@@ -5,15 +5,90 @@ Solo vive aquí lo que ambos escribían igual, byte a byte (lo fija tests/test_c
 Lo que difiere a propósito (fecha_corta/«ayer», log_cargar, anti Top-15) sigue en cada módulo.
 """
 import html as _html
+import calendar
 import io
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 
 PAGO = 30                                   # cada ficha acertada paga 30
 POS = ["0", "00"] + [str(i) for i in range(1, 37)]
 IDX = {p: i for i, p in enumerate(POS)}
 K = len(POS)
+CARACAS = timezone(timedelta(hours=-4))
+MESES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
+
+
+def hoy_caracas():
+    return datetime.now(CARACAS).date()
+
+
+def marca_caracas(valor):
+    try:
+        marca = datetime.fromisoformat(valor)
+    except (TypeError, ValueError):
+        return None
+    return marca.astimezone(CARACAS).replace(tzinfo=None) if marca.tzinfo is not None else marca
+
+
+def antes_del_sorteo(corte, *marcas):
+    return all((instante := marca_caracas(valor)) is not None and instante < corte for valor in marcas)
+
+
+def orden_valido(orden, tablero):
+    return (isinstance(orden, list) and len(orden) == K
+            and all(type(c) is type(tablero[0]) for c in orden) and set(orden) == set(tablero))
+
+
+def ultimos_30_dias(registros):
+    hoy = hoy_caracas()
+    desde = (hoy - timedelta(days=29)).isoformat()
+    hasta = hoy.isoformat()
+    return sorted((r for r in registros if desde <= r["fecha"] <= hasta), key=lambda r: (r["fecha"], r["hora"]))
+
+
+def calendario_aciertos(resultados, mes, *, juego, hora, tab, id_):
+    """resultados indexa por fecha el puesto del ganador y su procedencia."""
+    hoy = hoy_caracas()
+    try:
+        primer_dia = datetime.strptime(mes or hoy.strftime("%Y-%m"), "%Y-%m").date()
+        if not 2000 <= primer_dia.year <= 2100:
+            raise ValueError
+    except (TypeError, ValueError):
+        primer_dia = hoy.replace(day=1)
+    anterior = (primer_dia - timedelta(days=1)).strftime("%Y-%m")
+    siguiente = (primer_dia.replace(day=28) + timedelta(days=4)).strftime("%Y-%m")
+    nombre_mes = f'{MESES[primer_dia.month - 1].capitalize()} {primer_dia.year}'
+    semanas = []
+    for semana in calendar.Calendar().monthdayscalendar(primer_dia.year, primer_dia.month):
+        celdas = []
+        for dia in semana:
+            if not dia:
+                celdas.append('<span class="cal-vacio" aria-hidden="true"></span>')
+                continue
+            fecha = primer_dia.replace(day=dia).isoformat()
+            puesto, origen = resultados.get(fecha, (None, ""))
+            clase, detalle = "cal-dia", "Sin datos"
+            if puesto is not None:
+                clase += " cal-acierto" if puesto <= 5 else " cal-top15" if puesto <= 15 else " cal-fallo"
+                detalle = f"{puesto}º puesto"
+            titulo = f'{fecha} · {detalle} · {juego} {hora}' + (f' · {origen}' if origen else '')
+            actual = ' aria-current="date"' if fecha == hoy.isoformat() else ''
+            celdas.append(f'<span class="{clase}" title="{esc(titulo)}" aria-label="{esc(titulo)}"{actual}>'
+                          f'<b>{dia}</b><small>{detalle}</small></span>')
+        semanas.append(f'<div class="cal-semana">{"".join(celdas)}</div>')
+    etiquetas = ''.join(f'<span>{d}</span>' for d in ("L", "M", "X", "J", "V", "S", "D"))
+    return (f'<section class="card calendario" id="{id_}" aria-labelledby="{id_}-titulo">'
+            f'<div class="jh"><div><h2 id="{id_}-titulo">Calendario de aciertos</h2>'
+            f'<p class="cal-sub">{juego} · {hora} · Top-15</p></div></div>'
+            f'<nav class="cal-nav" aria-label="Cambiar mes"><a href="/?tab={tab}&amp;mes={anterior}#{id_}" '
+            f'aria-label="Mes anterior">‹</a><b>{nombre_mes}</b><a href="/?tab={tab}&amp;mes={siguiente}#{id_}" '
+            f'aria-label="Mes siguiente">›</a></nav>'
+            f'<div class="cal-grid" aria-label="{nombre_mes}"><div class="cal-semana cal-cab">{etiquetas}</div>'
+            f'{"".join(semanas)}</div><p class="cal-leyenda"><span><i class="cal-ref intenso"></i>Top-5</span>'
+            '<span><i class="cal-ref"></i>puestos 6–15</span><span><i class="cal-ref gris"></i>fuera del Top-15</span></p>'
+            f'<p class="note">Solo se evalúan pronósticos guardados antes de las {hora}.</p></section>')
 
 
 def esc(s):

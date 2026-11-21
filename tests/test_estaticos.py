@@ -1,4 +1,4 @@
-"""CSS/JS viven en static/: deben ser byte a byte los que antes estaban embebidos en servidor.py."""
+"""El servidor carga las versiones verificadas de CSS y JavaScript desde static/."""
 import hashlib, json, os, sys
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -19,7 +19,7 @@ def test_css_identico_al_embebido():
     assert _sha(s.CSS) == _oro()["CSS"]
 
 
-def test_js_identico_al_embebido():
+def test_js_identico_a_la_version_verificada():
     assert _sha(s.JS) == _oro()["JS"]
 
 

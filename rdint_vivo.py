@@ -258,7 +258,8 @@ def preparar(calcular=False):
     for r in d["registros"]:
         if r.get("salio") is None and (r["fecha"], r["hora"]) in hechos:
             r["salio"] = hechos[(r["fecha"], r["hora"])]
-            r["puesto"] = r["orden"].index(r["salio"]) + 1
+            if comun.orden_valido(r.get("orden"), POS):
+                r["puesto"] = r["orden"].index(r["salio"]) + 1
             cambio = True
     f, h = siguiente(filas)
     ahora = datetime.now()
@@ -272,16 +273,21 @@ def preparar(calcular=False):
             ESTADO["calculando"] = False
         la = la_del_dia(f)
         con_la = h in la
-        if pend is None or (con_la and not pend.get("con_la_h")):
+        if pend is None or (con_la and pend.get("la_h") != la[h]):
             p = b1(p0, la, h)
             orden = sorted(POS, key=lambda c: (-p[IDX[c]], IDX[c]))
+            marca = datetime.now()
+            if marca >= hora_sorteo(f, h):
+                if cambio:
+                    log_guardar(d)
+                return dict(filas=filas, d=d, sig=(f, h), pend=pend)
             nuevo = {"fecha": f, "hora": h, "orden": orden,
                      # Las 38 (antes solo el Top-15): así RD se puede medir en mbits en vivo, como LA.
                      "prob": {c: round(p[IDX[c]], 5) for c in orden},
                      "con_la_h": con_la, "la_h": la.get(h), "la_h1": la.get(h - 1),
-                     "creado": (pend or {}).get("creado") or ahora.isoformat(timespec="seconds"),
-                     "actualizado": ahora.isoformat(timespec="seconds"),
-                     "modelo": "rdint_b1", "salio": None}
+                     "creado": (pend or {}).get("creado") or marca.isoformat(timespec="seconds"),
+                     "actualizado": marca.isoformat(timespec="seconds"),
+                     "modelo": "rdint_b1", "revision": os.environ.get("RAILWAY_GIT_COMMIT_SHA"), "salio": None}
             if pend is None:
                 d["registros"].append(nuevo)
             else:
@@ -292,8 +298,21 @@ def preparar(calcular=False):
     return dict(filas=filas, d=d, sig=(f, h), pend=pend)
 
 
-def marcador(d):
-    puestos = [r["puesto"] for r in d["registros"] if r.get("puesto")]
+def registros_evaluables(d, filas):
+    ganadores = {(f, h): cod for f, h, cod in filas}
+    vistos = {}
+    for r in d["registros"]:
+        f, h, cod = r["fecha"], r["hora"], r.get("salio")
+        if (cod not in IDX or ganadores.get((f, h)) != cod or r.get("anulado") or r.get("suspendido")
+                or not comun.orden_valido(r.get("orden"), POS)
+                or not comun.antes_del_sorteo(hora_sorteo(f, h), r.get("creado"), r.get("actualizado"))):
+            continue
+        vistos[f, h] = dict(r, puesto=r["orden"].index(cod) + 1)
+    return [vistos[k] for k in sorted(vistos)]
+
+
+def marcador(vistos):
+    puestos = [r["puesto"] for r in vistos]
     n = len(puestos)
     out = {"n": n, "puestos": puestos[::-1][:30],
            "top3": sum(p <= 3 for p in puestos), "top5": sum(p <= 5 for p in puestos),
@@ -342,7 +361,7 @@ def api():
     f, h = x["sig"]
     return {"sorteo": {"fecha": f, "hora": HORAS_RD[h]}, "pronostico": x["pend"],
             "ultimos": [list(r) for r in x["filas"][-24:]],   # [fecha, h, código]: regla de cambio en LA
-            "marcador": marcador(x["d"]), "estado": ESTADO}
+            "marcador": marcador(registros_evaluables(x["d"], x["filas"])), "estado": ESTADO}
 
 
 _e = comun.esc
@@ -397,13 +416,13 @@ def _sec(id_, titulo, meta, cuerpo):
 _COLS = comun.COLS
 
 
-def _resultados(d, limite=100):
+def _resultados(vistos):
     """Lista de resultados RD con el puesto que tenía el ganador en el Top congelado (como en Lotto Activo)."""
-    vistos = [r for r in d["registros"] if r.get("salio") and r.get("puesto")]
+    vistos = comun.ultimos_30_dias(vistos)
     if not vistos:
         return '<p class="note">Todavía no hay resultados RD con pronóstico guardado antes del sorteo.</p>', "aún vacío"
     filas = ""; dia = None
-    for r in reversed(vistos[-limite:]):
+    for r in reversed(vistos):
         if r["fecha"] != dia:
             dia = r["fecha"]
             filas += '<tr><th colspan="3" scope="rowgroup">%s</th></tr>' % _e(_fecha(dia).capitalize())
@@ -413,11 +432,10 @@ def _resultados(d, limite=100):
         filas += ('<tr><td class="h">%s</td><td class="s"><b>%s</b>%s</td>'
                   '<td class="p"><span class="puesto %s" title="%s">%dº<span class="sr"> %s</span></span></td></tr>'
                   % (HORAS_RD[r["hora"]], _e(r["salio"]), _e(NOMBRE[r["salio"]]), clase, tramo, p, tramo))
-    ult = [r["puesto"] for r in vistos[-48:]]
+    ult = [r["puesto"] for r in vistos]
     meta = "último: %dº · Top-5 en %d y Top-15 en %d de los últimos %d" % (
         vistos[-1]["puesto"], sum(x <= 5 for x in ult), sum(x <= 15 for x in ult), len(ult))
-    nota = ('<p class="note">Se muestran los últimos %d de %d.</p>' % (limite, len(vistos))
-            if len(vistos) > limite else "")
+    nota = '<p class="note">Últimos 30 días naturales (hora de Caracas).</p>'
     clave = ('<p class="clave"><span><span class="puesto p5">1º-5º</span>dentro de la jugada</span>'
              '<span><span class="puesto p15">6º-15º</span>solo ponderado</span>'
              '<span><span class="puesto fuera">16º+</span>fuera del Top-15</span></p>')
@@ -450,7 +468,7 @@ def _pasado(vistos, atras):
                "".join(fila(k, c) for k, c in enumerate(o[5:15], 6))))
 
 
-def html(atras=0):
+def html(atras=0, mes=None):
     with CERROJO:
         x = preparar()
     if x is None:
@@ -458,13 +476,16 @@ def html(atras=0):
     f, h = x["sig"]; pend = x["pend"]; d = x["d"]
     hoy = [r for r in x["filas"] if r[0] == f]
     la = la_del_dia(f)
-    partes = []
-    vistos = [r for r in d["registros"] if r.get("salio") and r.get("puesto")]
+    vistos = registros_evaluables(d, x["filas"])
+    calendario = {r["fecha"]: (r["puesto"], "") for r in vistos if r["hora"] == 0}
+    partes = [comun.calendario_aciertos(calendario, mes, juego="RD Internacional", hora="8:30 AM",
+                                        tab="rd", id_="rd-calendario")]
+    cuerpo_r, meta_r = _resultados(vistos)
+    historico = _sec("rd-historico", "Resultados y puestos en el Top · últimos 30 días", meta_r, cuerpo_r)
     if atras > 0 and vistos:
         partes.append(_pasado(vistos, atras))
         partes.append('<div style="height:14px"></div>')
-        cuerpo_r, meta_r = _resultados(d)
-        partes.append(_sec("rd-historico", "Resultados y puestos en el Top", meta_r, cuerpo_r))
+        partes.append(historico)
         return "".join(partes)
     # --- jugada (abierta, arriba)
     jugado = datetime.now() >= hora_sorteo(f, h)
@@ -508,8 +529,7 @@ def html(atras=0):
                   % (_nav(0, len(vistos)), _e(HORAS_RD[h]), pill, linea, cuerpo))
     partes.append('<div style="height:14px"></div>')
     # --- resultados con su puesto en el Top (misma lista que Lotto Activo)
-    cuerpo_r, meta_r = _resultados(d)
-    partes.append(_sec("rd-historico", "Resultados y puestos en el Top", meta_r, cuerpo_r))
+    partes.append(historico)
     # --- hoy
     tira = "".join('<span class="chip"><small>%s</small> <b>%s</b> %s</span>' % (HORAS_RD[hh], cod, _e(NOMBRE[cod]))
                    for _, hh, cod in hoy) or '<span class="note">Aún no hay sorteos RD hoy.</span>'
@@ -519,7 +539,7 @@ def html(atras=0):
                        '<h3>RD Internacional</h3><div class="tira">%s</div>'
                        '<h3>Lotto Activo</h3><div class="tira">%s</div>' % (tira, tira_la)))
     # --- marcador
-    m = marcador(d)
+    m = marcador(vistos)
     if m["n"]:
         filas_m = "".join('<tr><td>%s</td><td>%d</td><td class="%s">%+d</td><td>%s %%</td></tr>'
                           % (_e(p["plan"]), p["apostado"], "ok" if p["neto"] >= 0 else "bad", p["neto"],

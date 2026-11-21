@@ -1,6 +1,7 @@
 """Auditoría 8:00 del 2026-10-31 (investigacion/2026-10-31/auditoria_8am, hallazgo P2): las vistas no pueden presentar
 como previo un pronóstico creado a la hora del sorteo o después, que el marcador (`resueltas`) ya rechaza."""
 import os, sys
+from datetime import date
 
 import pytest
 
@@ -57,6 +58,7 @@ def test_mesa_stats_no_cuenta_el_tardio(monkeypatch):
 
 
 def test_el_pronostico_previo_sigue_contando(sin_rd, monkeypatch):
+    monkeypatch.setattr(s.comun, "hoy_caracas", lambda: date(2026, 10, 23))
     r = _reg(PREVIO); d = {"registros": [r]}
     assert len(s.resueltas(d)) == 1
     assert "Top-15 en 1" in s.resumen_resultados(d)

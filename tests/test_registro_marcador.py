@@ -101,7 +101,11 @@ def test_deshacer_reabre_el_pronostico_en_vez_de_anularlo(datos):
 
 
 def test_registrar_error_de_escritura_no_anota(datos, monkeypatch):
-    hist, _, lineas = datos
+    hist, log, lineas = datos
+    e = s.estado(s.cargar())
+    pendiente = {"fecha": e["pf"], "hora": e["ph"], "top3": ORDEN[:3], "orden_completo": ORDEN, "salio": None}
+    anterior = json.dumps({"registros": [pendiente]})
+    log.write_text(anterior, encoding="utf-8")
     real = open
     def open_roto(f, mode="r", *a, **k):
         if str(f) == s.HIST and "a" in mode: raise OSError("sin escritura")
@@ -111,6 +115,7 @@ def test_registrar_error_de_escritura_no_anota(datos, monkeypatch):
     assert clase == "bad" and "NO se registró" in texto
     monkeypatch.undo()
     assert hist.read_text(encoding="utf-8") == "".join(lineas)
+    assert log.read_text(encoding="utf-8") == anterior
 
 
 # ----------------------------------------------------------------- marcador

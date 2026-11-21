@@ -13,7 +13,6 @@ Sin numpy/scipy funciona con el modelo antiguo (solo librería estándar).
 import hashlib, hmac, os, sys, json, math, webbrowser, threading, subprocess, time, html
 import io
 import re
-import calendar
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs
 from http.cookies import SimpleCookie, CookieError
@@ -365,7 +364,12 @@ def cola_binomial(k, n, p):
     """P(X >= k) exacta: probabilidad de sacar k o más aciertos por pura suerte."""
     if n <= 0 or k <= 0:
         return 1.0
-    return sum(comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1))
+    if p == 0.0 or p == 1.0:
+        return float(p == 1.0 and k <= n)
+    log_n = math.lgamma(n + 1)
+    log_p, log_fallo = math.log(p), math.log1p(-p)
+    return min(1.0, math.fsum(math.exp(log_n - math.lgamma(i + 1) - math.lgamma(n - i + 1)
+                                      + i * log_p + (n - i) * log_fallo) for i in range(k, n + 1)))
 
 def marcador(d):
     """Marcador del modelo EN USO. Las predicciones del modelo antiguo
@@ -814,6 +818,72 @@ def sombra_registros(d):
     out.sort(key=lambda r: (r["fecha"], r["hora"]))
     return out
 
+
+def congelar_publicado(r, instante=None):
+    """Conserva la última revisión previa del ranking que usa la pestaña principal."""
+    f, h = r["fecha"], r["hora"]
+    corte = experimentos.hora_sorteo(f, h)
+    if r.get("salio") is not None or not vigente(r) or suspendido(r):
+        return False
+    reloj = lambda: (instante or datetime.now(comun.CARACAS)).isoformat(timespec="seconds")
+    if not comun.antes_del_sorteo(corte, reloj(), r.get("creado"), r.get("calculado", r.get("creado"))):
+        return False
+    capa = r.get("sombra") or {}
+    if MOTOR_PRINCIPAL == "ag12_rd" and capa.get("ag12"):
+        scores, usado_rd = experimentos.principal(r, {})
+        orden = sorted(range(K), key=lambda i: (-scores[i], i))
+        modelo = "ag12+RD+capas" if isinstance(capa.get("capas"), dict) else "ag12+RD"
+        info_rd = None
+    else:
+        orden, info_rd = cambio_rd15(r.get("orden_completo") or [], f, h)
+        modelo, scores, usado_rd = r.get("modelo"), r.get("scores"), False
+    if not comun.orden_valido(orden, range(K)):
+        return False
+    nuevo = {"modelo": modelo, "orden": orden, "scores": scores, "usado_rd": usado_rd, "cambio_rd": info_rd,
+             "revision": os.environ.get("RAILWAY_GIT_COMMIT_SHA")}
+    anterior = r.get("publicado") or {}
+    if all(anterior.get(k) == v for k, v in nuevo.items()):
+        return False
+    marca = reloj()
+    if not comun.antes_del_sorteo(corte, marca):
+        return False
+    r["publicado"] = dict(nuevo, creado=marca)
+    return True
+
+
+def registros_jugados(d, resultados):
+    """Ranking principal por fecha y turno, independiente del motor pendiente."""
+    vistos = {}
+    for r in d["registros"]:
+        f, h = r["fecha"], r["hora"]
+        ganador = r.get("salio")
+        if (f < CREADO_FIABLE_DESDE or ganador is None or not vigente(r) or suspendido(r)
+                or resultados.get((f, h)) != ganador):
+            continue
+        corte = experimentos.hora_sorteo(f, h)
+        if not comun.antes_del_sorteo(corte, r.get("creado"), r.get("calculado", r.get("creado"))):
+            continue
+        pub = r.get("publicado")
+        sombra = r.get("sombra") or {}
+        if pub is not None:
+            if not comun.antes_del_sorteo(corte, pub.get("creado")):
+                continue
+            orden, scores, modelo = pub.get("orden"), pub.get("scores"), pub.get("modelo")
+            origen = ""
+        elif f < "2026-10-17":
+            orden, scores, modelo = r.get("orden_completo"), r.get("scores"), r.get("modelo")
+            origen = "Ensamble archivado"
+        elif f >= "2026-10-20" and sombra.get("ag12") and (h == 0 or isinstance(sombra.get("rd"), dict)):
+            scores, _ = experimentos.principal(r, {})
+            orden = sorted(range(K), key=lambda i: (-scores[i], i))
+            modelo = "ag12+RD+capas" if isinstance(sombra.get("capas"), dict) else "ag12+RD"
+            origen = "Ranking reconstruido"
+        else:
+            continue
+        if comun.orden_valido(orden, range(K)):
+            vistos[f, h] = dict(r, orden_completo=orden, top3=orden[:3], scores=scores, modelo=modelo, origen=origen)
+    return [vistos[k] for k in sorted(vistos)]
+
 def marcador_cambio_rd(d):
     return experimentos.marcador_cambio_rd(resueltas(d), fichas_por_puesto())
 
@@ -895,7 +965,11 @@ def html_jugada(e, calculando, pend, aviso_modelo, modelo, n_pasados=0, tab="la"
     orden = e["orden"]
     if pend is not None:
         orden = pend.get("orden_completo") or pend["top3"]
-    orden, info_rd = cambio_rd15(orden, e["pf"], e["ph"])
+    publicado = (pend or {}).get("publicado") if tab == "la" else None
+    if publicado and not str(publicado.get("modelo")).startswith("ag12+"):
+        orden, info_rd = publicado["orden"], publicado.get("cambio_rd")
+    else:
+        orden, info_rd = cambio_rd15(orden, e["pf"], e["ph"])
     esc5, pond = fichas_por_puesto(), fichas_por_puesto(PONDERADO)
     def fila(r, i):
         return fila_jugada(r, POS[i], ANIM[POS[i]].title(),
@@ -945,10 +1019,12 @@ def html_pasado_la(d, atras, vistos=None, tab="la"):
            f' · puesto {p}º ({tramo})</p>')
     top5 = "".join(fila(k, i) for k, i in enumerate(orden[:5], 1))
     resto = "".join(fila(k, i) for k, i in enumerate(orden[5:15], 6))
+    nota = (f'{esc(r["origen"])} a partir de datos anteriores al sorteo.' if r.get("origen") else
+            "Es el Top congelado antes del sorteo, el mismo que se puntúa en el marcador.")
     return (f'<section class="card jugada" id="sorteo" aria-labelledby="jug-t">'
             f'{html_nav_hist(tab, atras, len(vistos))}{cab}'
             f'<ol class="jug">{COLS_JUGADA}{top5}</ol><ol class="jug resto" start="6">{resto}</ol>'
-            '<p class="note">Es el Top congelado antes del sorteo, el mismo que se puntúa en el marcador.</p></section>')
+            f'<p class="note">{nota}</p></section>')
 
 # Prueba ciega del "animal del día" (herramientas/exploracion/animal_dia.py, 254 días no vistos):
 # Top-1 al abrir el día sale el 38,6 % de los días (azar 29,5 %); alguno del Top-2, el 60,6 % (azar 50,9 %).
@@ -978,29 +1054,29 @@ def _clase_puesto(p):
     if p is None: return "fuera"
     return "p5" if p <= 5 else "p15" if p <= TOP_N else "fuera"
 
-def resumen_resultados(d, ultimos=360, regs=None):
+def resumen_resultados(d, regs=None):
     """Línea corta para el desplegable: último puesto y Top-15 reciente."""
-    vistos = [r for r in (d["registros"] if regs is None else regs) if resuelto_previo(r)]
+    vistos = comun.ultimos_30_dias(r for r in (d["registros"] if regs is None else regs) if resuelto_previo(r))
     if not vistos:
         return "aún no hay resultados con pronóstico"
     p = puesto_ganador(vistos[-1])
     partes = [f"último: {p}º" if p else "último: sin puesto"]
-    puestos = [x for x in (puesto_ganador(r) for r in vistos[-ultimos:]) if x is not None]
+    puestos = [x for x in (puesto_ganador(r) for r in vistos) if x is not None]
     if puestos:
         partes.append(f"Top-5 en {sum(1 for x in puestos if x <= 5)} y Top-15 en "
                       f"{sum(1 for x in puestos if x <= TOP_N)} de los últimos {len(puestos)}")
     return " · ".join(partes)
 
-def html_resultados(d, limite=360, regs=None):
+def html_resultados(d, regs=None):
     """Una sola lista: cada resultado y en qué puesto del Top quedó el ganador.
 
     Sustituye en la página al histórico en tabla y a «Últimas 48» (que era
     un resumen del mismo dato); el resumen corto va en la línea del desplegable."""
-    vistos = [r for r in (d["registros"] if regs is None else regs) if resuelto_previo(r)]
+    vistos = comun.ultimos_30_dias(r for r in (d["registros"] if regs is None else regs) if resuelto_previo(r))
     if not vistos:
         return '<p class="note">Todavía no hay resultados con pronóstico guardado antes del sorteo.</p>'
     cuerpo = ""; dia = None
-    for r in reversed(vistos[-limite:]):
+    for r in reversed(vistos):
         if r["fecha"] != dia:
             dia = r["fecha"]
             cuerpo += f'<tr><th colspan="3" scope="rowgroup">{esc(fecha_corta(dia).capitalize())}</th></tr>'
@@ -1012,11 +1088,11 @@ def html_resultados(d, limite=360, regs=None):
         else:
             marca = "Top-3" if r["salio"] in r["top3"] else "fuera del Top-3"
             badge = f'<span class="puesto {"p5" if r["salio"] in r["top3"] else "fuera"}" title="{marca}">{marca}</span>'
+        origen = f'<br><small>{esc(r["origen"])}</small>' if r.get("origen") else ""
         cuerpo += (f'<tr><td class="h">{HORAS[r["hora"]]}</td>'
-                   f'<td class="s"><b>{esc(s)}</b>{esc(ANIM[s].title())}</td>'
+                   f'<td class="s"><b>{esc(s)}</b>{esc(ANIM[s].title())}{origen}</td>'
                    f'<td class="p">{badge}</td></tr>')
-    nota = (f'<p class="note">Se muestran los últimos {limite} de {len(vistos)}.</p>'
-            if len(vistos) > limite else "")
+    nota = '<p class="note">Últimos 30 días naturales (hora de Caracas).</p>'
     clave = ('<p class="clave"><span><span class="puesto p5">1º-5º</span>dentro de la jugada</span>'
              '<span><span class="puesto p15">6º-15º</span>solo ponderado</span>'
              '<span><span class="puesto fuera">16º+</span>fuera del Top-15</span></p>')
@@ -1025,57 +1101,10 @@ def html_resultados(d, limite=360, regs=None):
             '<p class="note">Solo cuentan pronósticos guardados antes de conocer el resultado.</p>')
 
 def html_calendario_8am(d, mes=None):
-    """Vista mensual del puesto guardado para Lotto Activo a las 8:00 AM."""
-    hoy = date.today()
-    try:
-        anio, numero_mes = (int(x) for x in (mes or hoy.strftime("%Y-%m")).split("-"))
-        if not 1 <= numero_mes <= 12 or not 2000 <= anio <= 2100:
-            raise ValueError
-    except (TypeError, ValueError):
-        anio, numero_mes = hoy.year, hoy.month
-    primer_dia = date(anio, numero_mes, 1)
-    anterior = (primer_dia - timedelta(days=1)).strftime("%Y-%m")
-    siguiente_mes = (primer_dia.replace(day=28) + timedelta(days=4)).replace(day=1).strftime("%Y-%m")
-    resultados = {}
-    for r in d.get("registros", []):
-        if r.get("hora") != 0 or not resuelto_previo(r) or not r.get("fecha", "").startswith(f"{anio:04d}-{numero_mes:02d}-"):
-            continue
-        p = puesto_ganador(r)
-        if p is None and r.get("salio") in r.get("top3", []):
-            p = r["top3"].index(r["salio"]) + 1
-        if p is not None:
-            resultados[r["fecha"]] = p
-
-    semanas = calendar.Calendar(firstweekday=0).monthdayscalendar(anio, numero_mes)
-    celdas = []
-    for semana in semanas:
-        for dia in semana:
-            if not dia:
-                celdas.append('<span class="cal-vacio" aria-hidden="true"></span>')
-                continue
-            fecha = f"{anio:04d}-{numero_mes:02d}-{dia:02d}"
-            tuvo_resultado = fecha in resultados
-            puesto = resultados.get(fecha)
-            clase, detalle = "cal-dia", "Sin datos"
-            if tuvo_resultado:
-                clase += " cal-acierto" if puesto <= 5 else " cal-top15" if puesto <= 15 else " cal-fallo"
-                detalle = f"{puesto}º puesto"
-            titulo = f'{fecha} · {detalle} · Lotto Activo 8:00 AM'
-            actual = ' aria-current="date"' if fecha == hoy.isoformat() else ''
-            celdas.append(f'<span class="{clase}" title="{titulo}" aria-label="{titulo}"{actual}>'
-                          f'<b>{dia}</b><small>{detalle}</small></span>')
-    semanas_html = "".join(f'<div class="cal-semana">{"".join(celdas[i:i+7])}</div>' for i in range(0, len(celdas), 7))
-    etiquetas = ''.join(f'<span>{d}</span>' for d in ("L", "M", "X", "J", "V", "S", "D"))
-    nombre_mes = f'{MESES[numero_mes - 1].capitalize()} {anio}'
-    return (f'<section class="card calendario" id="calendario" aria-labelledby="cal-t">'
-            f'<div class="jh"><div><h2 id="cal-t">Calendario de aciertos</h2>'
-            '<p class="cal-sub">Lotto Activo · 8:00 AM · Top-15</p></div></div>'
-            f'<nav class="cal-nav" aria-label="Cambiar mes"><a href="/?mes={anterior}#calendario" aria-label="Mes anterior">‹</a>'
-            f'<b>{nombre_mes}</b><a href="/?mes={siguiente_mes}#calendario" aria-label="Mes siguiente">›</a></nav>'
-            f'<div class="cal-grid" aria-label="{nombre_mes}"><div class="cal-semana cal-cab">{etiquetas}</div>'
-            f'{semanas_html}</div><p class="cal-leyenda"><span><i class="cal-ref intenso"></i>Top-5</span>'
-            '<span><i class="cal-ref"></i>puestos 6–15</span><span><i class="cal-ref gris"></i>fuera del Top-15</span></p>'
-            '<p class="note">Solo se evalúa el pronóstico guardado antes del sorteo de las 8:00 AM.</p></section>')
+    resultados = {r["fecha"]: (p, r.get("origen", "")) for r in d["registros"]
+                  if r["hora"] == 0 and resuelto_previo(r) and (p := puesto_ganador(r)) is not None}
+    return comun.calendario_aciertos(resultados, mes, juego="Lotto Activo", hora="8:00 AM",
+                                    tab="la", id_="calendario")
 
 # Salud del modelo (2026-10-04, investigacion/2026-10-04/rondas_top_n/r6.py).
 # Tasas de referencia = lo que cada jugada acertó en el tramo de prueba
@@ -1087,14 +1116,14 @@ SALUD_JUGADAS = [("Top-2", [1, 1], 0.085), ("Top-5 escalonado", [2, 2, 2, 1, 1],
                  ("Top-15", [1] * 15, 0.495)]
 SALUD_VENTANAS = [("7 días", 7), ("30 días", 30), ("Desde el inicio", None)]
 
-def salud_modelo(d, hoy=None):
+def salud_modelo(d, hoy=None, *, registros=None, jugadas=SALUD_JUGADAS):
     """Aciertos y retorno por jugada en 7 días, 30 días y desde el inicio, contra la referencia.
 
     estado por ventana (sobre el Top-15, el de más potencia): "normal" si
     P(tan pocos aciertos | referencia) >= 5 %, "bajo" entre 1 % y 5 %,
     "alarma" por debajo de 1 %. Con menos de 36 sorteos: "pocos datos".
     """
-    regs = sorted(((r["fecha"], r["hora"], p) for r in resueltas(d)
+    regs = sorted(((r["fecha"], r["hora"], p) for r in (resueltas(d) if registros is None else registros)
                    if (p := puesto_ganador(r)) is not None), key=lambda x: (x[0], x[1]))
     if not regs:
         return None
@@ -1105,7 +1134,7 @@ def salud_modelo(d, hoy=None):
         sel = [p for f, _, p in regs if f >= desde]
         n = len(sel)
         jug = []
-        for jn, fichas, ref in SALUD_JUGADAS:
+        for jn, fichas, ref in jugadas:
             k = sum(1 for p in sel if p <= len(fichas))
             gan = sum(30 * fichas[p - 1] for p in sel if p <= len(fichas))
             costo = n * sum(fichas)
@@ -1118,6 +1147,17 @@ def salud_modelo(d, hoy=None):
                   else "bajo" if p15 < 0.05 else "normal")
         out.append({"ventana": nombre, "n": n, "estado": estado, "jugadas": jug})
     return {"hasta": regs[-1][0], "ventanas": out}
+
+
+def salud_principal():
+    d = log_cargar()
+    jugados = registros_jugados(d, {(f, h): v for f, h, v in cargar()})
+    general = salud_modelo(d, registros=jugados)
+    if general is None:
+        return None
+    return dict(general, fuente="ranking principal de cada sorteo",
+                ocho_am=salud_modelo(d, registros=[r for r in jugados if r["hora"] == 0],
+                                     jugadas=[("Top-15", [1] * 15, 0.605)]))
 
 def html_herramientas():
     est = estado_tareas()
@@ -1202,6 +1242,7 @@ def preparar():
         cambio = experimentos.congelar_rd(pend, rd_vivo, _ahora_dt()) or cambio
         # Capas del motor principal (fecha y rueda): el ganador anterior queda fijado tal como estaba antes del sorteo.
         cambio = experimentos.congelar_capas(pend, filas, _ahora_dt()) or cambio
+        cambio = congelar_publicado(pend) or cambio
     # ag13 en sombra: lo que publicaron los pronosticadores esa mañana (solo insumo; no toca el pronóstico ni el marcador).
     cambio = experimentos.completar_pron(d["registros"], DATOS) or cambio
     # Lo que se muestra es SIEMPRE el pronóstico congelado que se puntúa: tras
@@ -1244,25 +1285,26 @@ def preparar():
                 modelo=modelo, pend=pend, tri_mostrada=tri_mostrada, faltan_h=faltan_h)
 
 
-def html_rd(atras=0):
+def html_rd(atras=0, mes=None):
     """Fragmento de la pestaña RD Internacional. Si el módulo falla, la
     pestaña lo dice y Lotto Activo sigue funcionando."""
     try:
         import rdint_vivo
-        return rdint_vivo.html(atras)
+        return rdint_vivo.html(atras, mes)
     except Exception as ex:  # noqa: BLE001
         print(f"[rdint] {ahora()} html: {ex!r}", file=sys.stderr, flush=True)
         return '<div class="card"><p>RD Internacional se está preparando…</p></div>'
 
 
-def html_sombra(e, d, pend, filas=None, atras=0, tab="sombra", principal=False, registro=""):
+def html_sombra(e, d, pend, filas=None, atras=0, tab="sombra", principal=False, registro="", historial=None):
     """Tercera pestaña: el motor en sombra (ag12 con la regla de RD) con lo mismo que la principal: animales del día,
     próximo sorteo y sorteos pasados, historial de cuadrantes, resultados y puestos, y su marcador contra el ensamble.
     Solo muestra: el pronóstico que se puntúa y se juega sigue siendo el de la pestaña Lotto Activo. Si algo falla,
     la pestaña lo dice y el resto de la web sigue."""
     try:
         regs = sombra_registros(d)
-        pasados = [r for r in regs if resuelto_previo(r)]
+        historial = regs if historial is None else historial
+        pasados = [r for r in historial if resuelto_previo(r)]
         hora, fecha = HORAS[e["ph"]], fecha_corta(e["pf"])
         if atras > 0 and pasados:
             jugada = html_pasado_la(d, atras, pasados, tab)
@@ -1277,13 +1319,17 @@ def html_sombra(e, d, pend, filas=None, atras=0, tab="sombra", principal=False, 
             if not p:
                 cuerpo = '<div class="tip">El motor en sombra aún no tiene su pronóstico para este sorteo; la página se actualiza sola.</div>'
             else:
-                try:
-                    rd = experimentos._rd_por_slot()
-                except Exception:  # noqa: BLE001
-                    rd = {}
-                q, usado = experimentos.principal(pend, rd)
+                publicado = pend.get("publicado") if principal else None
+                if publicado and str(publicado.get("modelo")).startswith("ag12+"):
+                    q, usado, orden = publicado["scores"], publicado["usado_rd"], publicado["orden"]
+                else:
+                    try:
+                        rd = {} if principal else experimentos._rd_por_slot()
+                    except Exception:  # noqa: BLE001
+                        rd = {}
+                    q, usado = experimentos.principal(pend, rd)
+                    orden = sorted(range(K), key=lambda i: (-q[i], i))
                 tot = sum(q) or 1.0
-                orden = sorted(range(K), key=lambda i: (-q[i], i))
                 esc5, pond = fichas_por_puesto(), fichas_por_puesto(PONDERADO)
 
                 def fila(r, i):
@@ -1357,9 +1403,10 @@ def html_sombra(e, d, pend, filas=None, atras=0, tab="sombra", principal=False, 
         return ((f'{hoy}<div class="duo">{jugada}{registro}</div>{marcador}' if registro else f'{hoy}{jugada}{marcador}')
                 + sec("sec-mesa-s", "Historial de cuadrantes",
                       f"los 38 animales por cuadrante, puesto o días sin salir · "
-                      f"{format(len(regs), ',').replace(',', '.')} sorteos del motor ag12 + RD", html_mesa("-s"))
-                + sec("historico-s", "Resultados y puestos en el Top", esc(resumen_resultados(d, regs=regs)),
-                      html_resultados(d, regs=regs)))
+                      f"{format(len(historial), ',').replace(',', '.')} sorteos guardados",
+                      html_mesa("-s", "principal" if principal else "sombra"))
+                + sec("historico-s", "Resultados y puestos en el Top · últimos 30 días",
+                      esc(resumen_resultados(d, regs=historial)), html_resultados(d, regs=historial)))
     except Exception as ex:  # noqa: BLE001
         print(f"[sombra] {ahora()} html: {ex!r}", file=sys.stderr, flush=True)
         return '<div class="card"><p>El motor en sombra se está preparando…</p></div>'
@@ -1371,6 +1418,7 @@ def render(banca=None, tab="la", atras=0, autorizado=True, mes=None):
     calculando, aviso_modelo, modelo = x["calculando"], x["aviso_modelo"], x["modelo"]
     pend = x["pend"]
     tab = tab if tab in ("rd", "sombra") else "la"
+    jugados = registros_jugados(d, {(f, h): v for f, h, v in filas})
     # Motor principal ag12 + RD: va en la pestaña Lotto Activo ("la") y el ensamble pasa a la tercera ("sombra",
     # rotulada «Modelo anterior»). Si este sorteo no tiene pronóstico de ag12 (falló sombra_de), la principal
     # vuelve a mostrar el ensamble para que nunca quede sin jugada.
@@ -1388,8 +1436,9 @@ def render(banca=None, tab="la", atras=0, autorizado=True, mes=None):
     # Pestaña del ensamble: "la" si sigue siendo el principal, "sombra" (Modelo anterior) si manda ag12 + RD.
     t_ens = "sombra" if principal_ag12 else "la"
     atras_ens = atras_s if principal_ag12 else atras_la
-    jugada = (html_pasado_la(d, atras_ens, tab=t_ens) if atras_ens > 0 and la_pasados(d)
-              else html_jugada(e, calculando, pend, aviso_modelo, modelo, len(la_pasados(d)), tab=t_ens))
+    vistos_ens = la_pasados(d) if principal_ag12 else jugados
+    jugada = (html_pasado_la(d, atras_ens, vistos=vistos_ens, tab=t_ens) if atras_ens > 0 and vistos_ens
+              else html_jugada(e, calculando, pend, aviso_modelo, modelo, len(vistos_ens), tab=t_ens))
     if MOTOR_PRINCIPAL == "ag12_rd" and not principal_ag12 and not calculando:
         aviso += ('<div class="tip">El motor ag12 + RD no tiene pronóstico para este sorteo: '
                   'se muestra el del ensamble (modelo anterior).</div>')
@@ -1401,18 +1450,18 @@ def render(banca=None, tab="la", atras=0, autorizado=True, mes=None):
         + sec("sec-mesa", "Historial de cuadrantes",
               f"los 38 animales por cuadrante, puesto o días sin salir · "
               f"{format(n_mesa, ',').replace(',', '.')} sorteos guardados",
-              html_mesa())
-        + sec("historico", "Resultados y puestos en el Top", esc(resumen_resultados(d)), html_resultados(d)))
+              html_mesa(modelo="la" if principal_ag12 else "principal"))
+        + sec("historico", "Resultados y puestos en el Top · últimos 30 días",
+              esc(resumen_resultados(d, regs=vistos_ens)), html_resultados(d, regs=vistos_ens)))
     if principal_ag12:
         panel_la = (aviso + html_sombra(e, d, pend, filas, atras_la, tab="la", principal=True,
-                                        registro=html_registro(e, autorizado)) + herramientas)
+                                        registro=html_registro(e, autorizado), historial=jugados) + herramientas)
         panel_s = panel_ens
     else:
         panel_la = panel_ens + herramientas
         panel_s = html_sombra(e, d, pend, filas, atras_s)
 
-    datos_calendario = {"registros": sombra_registros(d)} if principal_ag12 else d
-    panel_la = html_calendario_8am(datos_calendario, mes) + panel_la
+    panel_la = html_calendario_8am({"registros": jugados}, mes) + panel_la
 
     def pestana(clave, nombre, sub):
         on = clave == tab
@@ -1434,7 +1483,7 @@ def render(banca=None, tab="la", atras=0, autorizado=True, mes=None):
         f'<section class="panel" id="p-la" role="tabpanel" aria-labelledby="t-la"{"" if tab == "la" else " hidden"}>'
         f'{panel_la}</section>'
         f'<section class="panel" id="p-rd" role="tabpanel" aria-labelledby="t-rd"{"" if tab == "rd" else " hidden"}>'
-        f'{html_rd(atras_rd)}</section>'
+        f'{html_rd(atras_rd, mes)}</section>'
         f'<section class="panel" id="p-sombra" role="tabpanel" aria-labelledby="t-sombra"{"" if tab == "sombra" else " hidden"}>'
         f'{panel_s}</section>'
         '<footer>Es un juego de azar: ningún modelo garantiza ganar. Juega solo lo que puedas perder.</footer></main>')
@@ -1484,7 +1533,6 @@ def registrar(num):
         with open(HIST, "a", encoding="utf-8") as fh:
             fh.write(f"{e['pf']} {e['ph']} {num}\n")
     except OSError as ex:
-        log_guardar(d)
         return (f"ERROR al guardar en el volumen: {ex}. NO se registró el resultado; "
                 f"reintenta. Si persiste, el contenedor está sin escritura.", "bad")
     reanudar_suspendidos(d)
@@ -1569,9 +1617,7 @@ def mesa_slots_hist(d, actual, regs=None):
     return h
 
 def modelo_api(modelo):
-    """"principal" -> el motor que se muestra en Lotto Activo; "ensamble" -> "la". Lo demás queda igual."""
-    if modelo == "principal":
-        return "sombra" if MOTOR_PRINCIPAL == "ag12_rd" else "la"
+    """El nombre `ensamble` es un alias de `la`."""
     return "la" if modelo == "ensamble" else modelo
 
 def mesa_datos(offset=0, modelo="la"):
@@ -1581,6 +1627,15 @@ def mesa_datos(offset=0, modelo="la"):
     filas = cargar(); e = estado(filas); d = log_cargar()
     actual = (e["pf"], e["ph"])
     regs = sombra_registros(d) if modelo == "sombra" else None
+    if modelo == "principal":
+        regs = registros_jugados(d, {(f, h): v for f, h, v in filas})
+        for r in d["registros"]:
+            pub = r.get("publicado")
+            if (r["fecha"], r["hora"]) == actual and vigente(r) and not suspendido(r) and pub:
+                if comun.antes_del_sorteo(experimentos.hora_sorteo(*actual), pub.get("creado")):
+                    regs.append(dict(r, modelo=pub["modelo"], scores=pub["scores"],
+                                     orden_completo=pub["orden"], top3=pub["orden"][:3]))
+                    break
     hist = mesa_slots_hist(d, actual, regs)
     total = 1 + len(hist)
     try: offset = int(offset)
@@ -1594,7 +1649,8 @@ def mesa_datos(offset=0, modelo="la"):
         pend = next((r for r in (d["registros"] if regs is None else regs)
                      if vigente(r) and (r["fecha"], r["hora"]) == actual), None)
         if regs is not None and pend is None:
-            return {"error": "El motor en sombra aún no tiene su pronóstico para este sorteo."}
+            return {"error": "Todavía no hay un pronóstico guardado para este sorteo.", "total": total}
+        tardio = _ahora_dt() >= experimentos.hora_sorteo(fecha, hora) and pend is None
         modelo = (pend or {}).get("modelo", "—")
         scores = (pend or {}).get("scores")
         orden = (pend or {}).get("orden_completo")
@@ -1667,8 +1723,10 @@ def mesa_stats(modelo="la"):
     Muestra en vivo y pequeña: NO es validación (para eso, walk-forward en desarrollo)."""
     modelo = modelo_api(modelo)
     filas = cargar(); d = log_cargar()
-    res = [r for r in (sombra_registros(d) if modelo == "sombra" else d["registros"])
-           if resuelto_previo(r)]
+    if modelo == "principal":
+        res = registros_jugados(d, {(f, h): v for f, h, v in filas})
+    else:
+        res = [r for r in (sombra_registros(d) if modelo == "sombra" else d["registros"]) if resuelto_previo(r)]
     quiero = {(r["fecha"], r["hora"]) for r in res}
     snap = {}; ult = {}
     for f, h, v in filas:
@@ -1718,10 +1776,10 @@ def _api(fn, *args):
         traceback.print_exc(file=sys.stderr)
         return {"error": "%s: %s" % (type(ex).__name__, ex)}
 
-def html_mesa(suf=""):
+def html_mesa(suf="", modelo="la"):
     """suf="" es la mesa de Lotto Activo; "-s", la del motor en sombra (ids propios, mismos estilos)."""
     return (
-        f'<div id="mesa{suf}" class="mesa-raiz">'
+        f'<div id="mesa{suf}" class="mesa-raiz" data-modelo="{modelo}">'
         f'<p class="mesa-slot" id="mesa{suf}-slot" aria-live="polite">cargando…</p>'
         '<div class="mesa-bar">'
         f'<div class="mesa-nav"><button type="button" class="sec" id="mesa{suf}-prev" aria-label="Sorteo anterior">'
@@ -1932,7 +1990,7 @@ RUTAS_JSON = {
     "/api/cambio_rd": (lambda q: _api(lambda: marcador_cambio_rd(log_cargar())), JSON_UTF8),
     "/api/sombra_decision": (lambda q: _api(lambda: decision_sombra(log_cargar())), JSON_UTF8),
     "/api/cambio_rd15": (lambda q: _api(lambda: marcador_cambio_rd15(log_cargar())), JSON_UTF8),
-    "/api/salud": (lambda q: _api(lambda: salud_modelo(log_cargar())), JSON_UTF8),
+    "/api/salud": (lambda q: _api(salud_principal), JSON_UTF8),
     "/api/sombra": (lambda q: _api(lambda: marcador_sombra(log_cargar())), JSON_UTF8),
     "/api/datos_publicados": (_ruta_datos_publicados, JSON_UTF8),
     "/api/topes": (lambda q: _api(topes_resumen), JSON_UTF8),

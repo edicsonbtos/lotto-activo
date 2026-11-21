@@ -81,11 +81,12 @@
 <script>
 (function(){
  // Una mesa por pestaña: suf '' = Lotto Activo, '-s' = motor en sombra (ids mesa<suf>-..., API con ?modelo=sombra).
- function mesa(suf, qs){
+ function mesa(suf){
   var off = 0, modo = 'rango', datos = null;
   var cuerpo = document.getElementById('mesa' + suf + '-cuerpo');
   if(!cuerpo) return;
   var raiz = document.getElementById('mesa' + suf);
+  var qs = '&modelo=' + encodeURIComponent(raiz.dataset.modelo);
   var slotEl = document.getElementById('mesa' + suf + '-slot'), posEl = document.getElementById('mesa' + suf + '-pos');
   var avisoEl = document.getElementById('mesa' + suf + '-aviso');
   var prev = document.getElementById('mesa' + suf + '-prev'), next = document.getElementById('mesa' + suf + '-next');
@@ -151,7 +152,14 @@
 
   function carga(){
     fetch('/api/mesa?offset=' + off + qs).then(function(r){ return r.json(); }).then(function(j){
-      if(j.error){ cuerpo.innerHTML = '<p class="note">' + esc(j.error) + '</p>'; return; }
+      if(j.error){
+        slotEl.textContent = 'Sorteo actual';
+        posEl.textContent = '';
+        next.disabled = true;
+        prev.disabled = !j.total || j.total < 2;
+        cuerpo.innerHTML = '<p class="note">' + esc(j.error) + '</p>';
+        return;
+      }
       datos = j; off = j.offset;
       var gan = j.winner !== null
         ? ' \u00b7 sali\u00f3 <b>' + esc(j.winner_num) + ' ' + esc(j.winner_nombre) + '</b>' +
@@ -202,8 +210,8 @@
 
   carga();
  }
- mesa('', '');
- mesa('-s', '&modelo=sombra');
+ mesa('');
+ mesa('-s');
 })();
 </script>
 
