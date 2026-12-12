@@ -90,6 +90,7 @@ def _escribir(filas):
         for fe, h, cod in filas:
             f.write("%s %d %s\n" % (fe, h, cod))
     os.replace(tmp, RD_HIST)
+    _B0.update(clave=None, p=None)
 
 
 def cargar_rd():
@@ -181,22 +182,32 @@ def resultados_oficiales(fecha):
 
 
 def sincronizar():
-    """Anota en orden los resultados RD que falten, desde el último día anotado hasta hoy."""
+    """Completa huecos internos y resultados nuevos sin sobrescribir los anotados."""
     filas = cargar_rd()
     hoy = date.today()
     f = date.fromisoformat(filas[-1][0])
-    nuevos = 0
+    por_dia = {}
+    for fecha, hora, _ in filas:
+        por_dia.setdefault(fecha, set()).add(hora)
+    # Evitar consultas repetidas a huecos históricos de años anteriores.
+    desde = (hoy - timedelta(days=2)).isoformat()
+    dias = {date.fromisoformat(fecha) for fecha, horas in por_dia.items()
+            if fecha >= desde and len(horas) < max(horas) + 1}
     while f <= hoy:
+        dias.add(f)
+        f += timedelta(days=1)
+    existentes = {(fecha, hora) for fecha, hora, _ in filas}
+    nuevos = 0
+    for f in sorted(dias):
         fe = f.isoformat()
         res = resultados_oficiales(fe)
         if res is None:
-            break
-        ult = (filas[-1][0], filas[-1][1])
+            continue
         for h in sorted(res):
-            if (fe, h) > ult:
-                filas.append((fe, h, res[h])); nuevos += 1
-        f += timedelta(days=1)
+            if (fe, h) not in existentes:
+                filas.append((fe, h, res[h])); existentes.add((fe, h)); nuevos += 1
     if nuevos:
+        filas.sort(key=lambda x: (x[0], x[1]))
         _escribir(filas)
     return nuevos, filas
 
@@ -480,6 +491,7 @@ def html(atras=0, mes=None):
     calendario = {r["fecha"]: (r["puesto"], "") for r in vistos if r["hora"] == 0}
     partes = [comun.calendario_aciertos(calendario, mes, juego="RD Internacional", hora="8:30 AM",
                                         tab="rd", id_="rd-calendario")]
+    partes.append(comun.panel_horas(((r, r["puesto"]) for r in comun.ultimos_30_dias(vistos)), 30))
     cuerpo_r, meta_r = _resultados(vistos)
     historico = _sec("rd-historico", "Resultados y puestos en el Top · últimos 30 días", meta_r, cuerpo_r)
     if atras > 0 and vistos:

@@ -115,11 +115,17 @@ def medir(registros, horario, ganadores, puesto, alternativa, *, historica, cerr
     filas = {(r["fecha"], r["hora"]): r for r in registros}
     assert len(filas) == len(registros), "Predicciones duplicadas"
     ventanas = {"general": horario, "primera_hora": {k for k in horario if k[1] == 0}}
+    cobertura = len(ventanas["primera_hora"] & filas.keys())
     out = {}
     for nombre, claves in ventanas.items():
         usados = [r for clave, r in sorted(filas.items()) if clave in claves]
         aciertos = [(r["fecha"], puesto(r) <= 15) for r in usados]
-        puntaje = puntuacion([x for _, x in aciertos], ver_contraste=historica or cerrada)
+        puntaje = puntuacion([x for _, x in aciertos], ver_contraste=historica or (cerrada and cobertura >= 27))
+        if not historica and cerrada and nombre == "primera_hora":
+            puntaje["cobertura_suficiente"] = cobertura >= 27
+            if cobertura >= 27:
+                puntaje["supera_azar"] = puntaje["p_supera_azar"] <= .025
+                puntaje["supera_equilibrio"] = puntaje["supera_azar"] and puntaje["p_supera_equilibrio"] <= .025
         puntaje.update(programados=len(claves), resultados=len(claves & ganadores.keys()),
                        por_version=dict(Counter(f'{r.get("modelo")}@{r.get("revision") or "sin revisión"}' for r in usados)))
         if historica or cerrada:
@@ -150,6 +156,8 @@ def evaluar(carpeta, fase):
     cerrada = hasta > datetime.fromisoformat(periodo[1]).replace(hour=19, minute=30)
     la_g = historial(copia["historial.txt"], comun.IDX.__getitem__)
     rd_g = historial(copia["rdint_historial.txt"], str)
+    if not historica:
+        cerrada = cerrada and (periodo[1], 11) in la_g and (periodo[1], 11) in rd_g
     la_log = json.loads(copia["predicciones.json"])
     rd_log = json.loads(copia["rdint_predicciones.json"])
     la_regs = la.registros_jugados(la_log, la_g)

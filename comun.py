@@ -48,6 +48,28 @@ def ultimos_30_dias(registros):
     return sorted((r for r in registros if desde <= r["fecha"] <= hasta), key=lambda r: (r["fecha"], r["hora"]))
 
 
+def panel_horas(pares, minuto):
+    """Una observación por ranking evaluable de los últimos treinta días."""
+    grupos = [[] for _ in range(12)]
+    for r, puesto in pares:
+        if puesto is not None:
+            grupos[r["hora"]].append(puesto)
+    def tasa(valores, k):
+        if not valores:
+            return "—"
+        n = sum(p <= k for p in valores)
+        return f"{n}/{len(valores)} · {100*n/len(valores):.1f} %".replace(".", ",")
+    filas = "".join(f'<tr><th scope="row">{8+h:02}:{minuto:02}</th>'
+                    f'<td>{tasa(v, 5)}</td><td>{tasa(v, 15)}</td></tr>' for h, v in enumerate(grupos))
+    resto = [p for v in grupos[1:] for p in v]
+    return sec(f"horas-{minuto}", "Aciertos por hora · últimos 30 días",
+               f"08:{minuto:02} · Top 15 · {tasa(grupos[0], 15)}",
+               f'<p class="note">Top 15 del resto del día · {tasa(resto, 15)}. Solo sorteos con pronóstico evaluable. '
+               'Las diferencias entre horas pueden cambiar con la muestra.</p>'
+               '<div class="desliza"><table class="tabla"><thead><tr><th>Caracas</th><th>Top 5</th>'
+               f'<th>Top 15</th></tr></thead><tbody>{filas}</tbody></table></div>')
+
+
 def calendario_aciertos(resultados, mes, *, juego, hora, tab, id_):
     """resultados indexa por fecha el puesto del ganador y su procedencia."""
     hoy = hoy_caracas()

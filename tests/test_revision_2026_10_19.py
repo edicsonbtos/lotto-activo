@@ -160,11 +160,14 @@ def test_marcador_sombra_usa_el_rd_congelado(monkeypatch):
     assert m["sorteos_con_rd"] == 0 and m["marcador"]["ag12_rd"]["top3"] == 1
 
 
-def test_registro_viejo_sin_rd_congelado_sigue_con_el_rd_anotado(monkeypatch):
+def test_registro_viejo_sin_rd_congelado_no_importa_rd_posterior(monkeypatch):
     r = _reg_sombra(salio=6)
     monkeypatch.setattr(experimentos, "_rd_por_slot", lambda: {("2026-10-19", 2): C5})
     reg = s.sombra_registros({"registros": [r], "tripletas": []})[0]
-    assert reg["orden_completo"][0] == 6
+    assert reg["orden_completo"][0] == 5
+    assert reg["scores"] == list(AG12)
+    monkeypatch.setattr(experimentos, "_rd_por_slot", lambda: {})
+    assert reg == s.sombra_registros({"registros": [r]})[0]
 
 
 # ------------------------------------------------------------------ 3. ag12 que faltaba

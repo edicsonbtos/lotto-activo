@@ -81,7 +81,17 @@ def test_con_rd_y_ic90_reproducen_lo_de_antes(datos):
 def test_servidor_conserva_sus_nombres_y_da_lo_mismo(datos):
     d, _ = datos
     assert servidor.marcador_cambio_rd(d) == ORO["marcador_cambio_rd"]
-    assert sin_claves_nuevas(servidor.marcador_sombra(d)) == ORO["marcador_sombra"]
+    sin_rd = servidor.marcador_sombra(d)
+    assert sin_rd["sin_rd_congelado"] == 55
+    assert sin_rd["sorteos_con_rd"] == 0
+    assert sin_rd["marcador"]["ag12_rd"] == sin_rd["marcador"]["ag12"]
+    # El oro presupone que RD ya estaba disponible. Fijarlo explícitamente antes de comparar.
+    for r in d["registros"]:
+        if r.get("sombra"):
+            experimentos.congelar_rd(dict(r, salio=None), datos[1], experimentos.hora_sorteo("2026-01-01", 0))
+    con_rd = servidor.marcador_sombra(d)
+    assert con_rd.pop("sin_rd_congelado") == 0
+    assert sin_claves_nuevas(con_rd) == ORO["marcador_sombra"]
     assert servidor.cambio_rd(list(range(38)), "2031-01-01", 2)[1] == ORO["cambio_rd"]["sin_rd"]
 
 

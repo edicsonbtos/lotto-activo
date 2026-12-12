@@ -10,8 +10,8 @@ herramientas/lotto_eval.py (mismos submodelos, misma cadencia de reajuste):
   (lo garantiza la prueba de fuga).
 * Los pesos del ensamble se reajustan cada R_ENS sorteos con predicciones
   walk-forward pasadas. Ese cálculo completo tarda varios minutos, así que se
-  guarda en pesos_ensamble.json y se rehace en segundo plano cuando cambia de
-  bloque; mientras tanto se usan los pesos del bloque anterior.
+  guarda en pesos_ensamble.json y se rehace dentro del hilo de predicción al
+  cambiar de bloque, antes de publicar. Si falla, se conservan los pesos anteriores.
 
 Si numpy/scipy no están instalados, servidor.py sigue con su modelo antiguo.
 """
@@ -98,7 +98,7 @@ class Predictor:
         self._lock = threading.Lock()
         self._cache = {}                 # clave historial -> (probs, info)
         self._calculando = None
-        self._hilo_pesos = None
+        self._lock_pesos = threading.Lock()
         self.error = None
 
     # ------------------------------------------------------------------ pesos
@@ -118,6 +118,16 @@ class Predictor:
             datos = LE.cargar(hist)
             n = len(datos)
             T = _frontera(n, LE.W, self.ens.R)
+            if n == T:
+                # El ajuste necesita una fila de salida, aunque solo entrena
+                # con filas < T. Su resultado ficticio nunca entra al ajuste.
+                from datetime import date, timedelta
+                h = int(datos.hora[-1]) + 1
+                f = datos.fecha[-1]
+                if h >= 12:
+                    h = 0
+                    f = (date.fromisoformat(f) + timedelta(days=1)).isoformat()
+                datos = _extender(datos, f, h)
             m = LE.cargar_modelo(os.path.join(HERR, "modelos", MODELO_ENSAMBLE + ".py"))
             m.predecir(datos.prefijo(T + 1), T)          # ajusta pesos con filas < T
             w = [float(x) for x in m.historial_pesos[-1][1]]
@@ -125,21 +135,27 @@ class Predictor:
                 json.dump({"frontera": T, "base": m.base, "pesos": w,
                            "calculado": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=1)
             os.replace(PESOS + ".tmp", PESOS)
+            with self._lock:
+                self._cache.clear()
+            return self._pesos_guardados()
         except Exception:
             self.error = traceback.format_exc()
 
     def _pesos(self, n, hist):
-        g = self._pesos_guardados()
         T = _frontera(n, LE.W, self.ens.R)
-        vigentes = g is not None and g.get("base") == self.ens.base and g.get("frontera") == T
-        if not vigentes and (self._hilo_pesos is None or not self._hilo_pesos.is_alive()):
-            self._hilo_pesos = threading.Thread(target=self._recalcular_pesos, args=(hist,), daemon=True)
-            self._hilo_pesos.start()
+        # calcular() ya corre en un hilo: esperar aquí no bloquea el servidor
+        # y evita sellar el primer pronóstico del bloque con pesos atrasados.
+        with self._lock_pesos:
+            g = self._pesos_guardados()
+            vigentes = g is not None and g.get("base") == self.ens.base and g.get("frontera") == T
+            if not vigentes:
+                g = self._recalcular_pesos(hist) or g
+                vigentes = g is not None and g.get("base") == self.ens.base and g.get("frontera") == T
         # Los pesos de un bloque ANTERIOR valen (solo usan pasado); los de un
         # bloque POSTERIOR no: se calcularon con sorteos que, para la fila n,
         # todavía no habían ocurrido. Eso pasa tras un «deshacer», que baja n
         # por debajo de la frontera ya guardada. En ese caso se usan pesos
-        # uniformes hasta que el recálculo en segundo plano termine.
+        # uniformes si el recálculo falla.
         if (g is not None and g.get("base") == self.ens.base
                 and g.get("frontera") is not None and g["frontera"] <= T):
             return np.array(g["pesos"]), g["frontera"], vigentes
@@ -193,9 +209,13 @@ class Predictor:
             crudo = f.read()
         huella = hashlib.sha1(crudo).hexdigest()
         clave = huella + f"|{fecha_sig}|{hora_sig}"
+        def clave_cache():
+            firma = json.dumps(self._pesos_guardados(), sort_keys=True)
+            return clave + "|" + hashlib.sha1(firma.encode()).hexdigest()
         with self._lock:
-            if clave in self._cache:
-                return self._cache[clave]
+            cache = clave_cache()
+            if cache in self._cache:
+                return self._cache[cache]
             if self._calculando == clave:
                 return None
             self._calculando = clave
@@ -218,7 +238,7 @@ class Predictor:
                 info["hist_n"] = sum(1 for l in crudo.splitlines() if l.strip())
                 info["calculado"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                 with self._lock:
-                    self._cache = {clave: (p, info)}
+                    self._cache = {clave_cache(): (p, info)}
             except Exception:
                 self.error = traceback.format_exc()
             finally:

@@ -42,6 +42,7 @@ from comun import (PAGO, POS, IDX, K, esc, fx as _fx, fila as fila_jugada, COLS 
                    nav as html_nav_hist, sec, guardar_json)
 import comun
 import experimentos
+import orden_sombra
 import topes
 P0 = 1.0 / K
 ANIM = {"0":"DELFÍN","00":"BALLENA","1":"CARNERO","2":"TORO","3":"CIEMPIÉS","4":"ALACRÁN",
@@ -800,16 +801,12 @@ _exposicion = experimentos.exposicion
 def sombra_registros(d):
     """Pronósticos de ag12 con la forma de un registro (fecha, hora, salio, scores, orden_completo, top3), con la regla
     de RD y, si el registro las congeló, las capas de fecha y rueda aplicadas al leerlos (experimentos.principal). Incluye el pendiente. Solo lectura: no toca el marcador."""
-    try:
-        rd = experimentos._rd_por_slot()
-    except Exception:  # noqa: BLE001
-        rd = {}
     out = []
     for r in d["registros"]:
         p = (r.get("sombra") or {}).get("ag12")
         if not vigente(r) or not p or r["fecha"] < SOMBRA_DESDE:
             continue
-        q, _ = experimentos.principal(r, rd)
+        q, _ = experimentos.principal(r, {})
         orden = sorted(range(K), key=lambda i: (-q[i], i))
         capas = isinstance(r["sombra"].get("capas"), dict)
         out.append({"fecha": r["fecha"], "hora": r["hora"], "salio": r.get("salio"), "scores": q,
@@ -847,6 +844,8 @@ def congelar_publicado(r, instante=None):
     marca = reloj()
     if not comun.antes_del_sorteo(corte, marca):
         return False
+    if anterior:
+        r.setdefault("publicaciones_previas", []).append(anterior)
     r["publicado"] = dict(nuevo, creado=marca)
     return True
 
@@ -891,10 +890,17 @@ def marcador_cambio_rd15(d):
     return experimentos.marcador_cambio_rd15(resueltas(d), fichas_por_puesto(PONDERADO))
 
 def decision_sombra(d):
-    return experimentos.decision_sombra(resueltas(d), fichas_por_puesto())
+    return experimentos.decision_sombra(resueltas(d), fichas_por_puesto(), rd={})
 
 def marcador_sombra(d):
-    return experimentos.marcador_sombra(resueltas(d), fichas_por_puesto())
+    # Mantener la serie histórica, pero no rellenar retrospectivamente los cruces.
+    filas = resueltas(d)
+    sin_rd = [r for r in filas if r["hora"] and (r.get("sombra") or {}).get("ag12")
+              and not isinstance(r["sombra"].get("rd"), dict)]
+    m = experimentos.marcador_sombra(filas, fichas_por_puesto(), rd={})
+    m["sin_rd_congelado"] = len(sin_rd)
+    m["ag13"]["sin_rd_congelado"] = sum("u" in (r.get("pron") or {}) for r in sin_rd)
+    return m
 
 def nota_cambio_rd(info):
     if info is None:
@@ -1176,6 +1182,22 @@ def html_herramientas():
     return (f'<p class="note">Corren en el servidor (en Railway no gastan tu PC) y no tocan tus datos. '
             f'Ejecutar pide la clave, como anotar.</p>{cuerpo}')
 
+def conciliar_pendientes(d, filas):
+    """Recupera el cierre si se guardó el resultado y falló la segunda escritura."""
+    pendientes = [r for r in d["registros"] if vigente(r) and not suspendido(r)
+                  and r.get("salio") is None and (r["fecha"], r["hora"]) <= filas[-1][:2]]
+    if not pendientes:
+        return False
+    ganadores = {(f, h): g for f, h, g in filas}
+    cambio = False
+    for r in pendientes:
+        k = r["fecha"], r["hora"]
+        if k in ganadores:
+            r.update(salio=ganadores[k], resuelto=ahora(), conciliado=True)
+            cambio = True
+    return cambio
+
+
 def preparar():
     """Congela el pronóstico del próximo sorteo (y la tripleta si toca).
 
@@ -1186,6 +1208,7 @@ def preparar():
     filas = cargar(); e = estado(filas)
     d = log_cargar()
     cambio, _ = resolver_tripletas(d, filas)
+    cambio = conciliar_pendientes(d, filas) or cambio
     calculando = False; info = {}; aviso_modelo = ""; modelo = "hazard_actual"
     if PRED is not None:
         res = PRED.obtener(HIST, e["pf"], e["ph"])
@@ -1197,8 +1220,7 @@ def preparar():
             e["orden"] = sorted(range(K), key=lambda i: (-e["sc"][i], i))
             modelo = modelo_de(info)
             if info.get("frontera_pesos") is not None and not info.get("pesos_vigentes"):
-                aviso_modelo = ('<div class="tip">Recalculando en segundo plano los pesos del ensamble '
-                                '(1 a 3 min); mientras, se usan los del bloque anterior.</div>')
+                aviso_modelo = '<div class="tip">El recálculo falló. Este turno usa pesos del bloque anterior.</div>'
         if PRED is not None and PRED.error:
             aviso_modelo += f'<div class="msg bad">Último error del modelo: {esc(PRED.error[-300:])}</div>'
     elif PRED_ERR:
@@ -1245,6 +1267,8 @@ def preparar():
         cambio = congelar_publicado(pend) or cambio
     # ag13 en sombra: lo que publicaron los pronosticadores esa mañana (solo insumo; no toca el pronóstico ni el marcador).
     cambio = experimentos.completar_pron(d["registros"], DATOS) or cambio
+    if pend is not None:
+        cambio = orden_sombra.sellar(pend) or cambio
     # Lo que se muestra es SIEMPRE el pronóstico congelado que se puntúa: tras
     # un deshacer o un reinicio el cálculo del momento puede no coincidir.
     if pend is not None:
@@ -1363,7 +1387,8 @@ def html_sombra(e, d, pend, filas=None, atras=0, tab="sombra", principal=False, 
                                  '<p class="note">Top-2 del motor en sombra a las 8:00, elegido antes del primer sorteo. '
                                  'Solo se mide: no reemplaza la jugada de Lotto Activo.</p>')) if filas is not None else ""
 
-        m = marcador_sombra(d)["marcador"]
+        resumen_sombra = marcador_sombra(d)
+        m = resumen_sombra["marcador"]
         dec = decision_sombra(d)
 
         def fila_m(nombre, k):
@@ -1397,6 +1422,9 @@ def html_sombra(e, d, pend, filas=None, atras=0, tab="sombra", principal=False, 
                          + f'Es el motor que se muestra desde el 16 de octubre por decisión tuya; la prueba estadística '
                          f'preregistrada sigue en pie y se decide con {dec.get("decide_con", 931)} sorteos (mediados de diciembre). '
                          f'El ensamble se sigue guardando y midiendo en la pestaña «Modelo anterior».</p>')
+        if resumen_sombra.get("sin_rd_congelado"):
+            veredicto += (f'<p class="note">En {resumen_sombra["sin_rd_congelado"]} turnos históricos '
+                         'sin registro previo de RD se evalúa la base sin ese ajuste.</p>')
         marcador = (f'<section class="card"><div class="jh"><h2>'
                     f'{"Cómo le va frente al modelo anterior" if principal else "Cómo le va frente al modelo actual"}'
                     f'</h2></div>{tabla}{veredicto}</section>')
@@ -1461,7 +1489,8 @@ def render(banca=None, tab="la", atras=0, autorizado=True, mes=None):
         panel_la = panel_ens + herramientas
         panel_s = html_sombra(e, d, pend, filas, atras_s)
 
-    panel_la = html_calendario_8am({"registros": jugados}, mes) + panel_la
+    horas = comun.panel_horas(((r, puesto_ganador(r)) for r in comun.ultimos_30_dias(jugados)), 0)
+    panel_la = html_calendario_8am({"registros": jugados}, mes) + horas + panel_la + orden_sombra.panel(jugados)
 
     def pestana(clave, nombre, sub):
         on = clave == tab
@@ -1526,9 +1555,18 @@ def registrar(num):
             d["registros"].append(pend)
     if pend is not None:
         pend["salio"] = IDX[num]; pend["resuelto"] = ahora()
-        if IDX[num] == pend["top3"][0]: estado_txt, clase = "¡ACIERTO Top-1!", "ok"
-        elif IDX[num] in pend["top3"]: estado_txt, clase = "acierto Top-3", "ok"
-        else: estado_txt = "fallo"
+        pub = pend.get("publicado") or {}
+        orden = pub.get("orden") or pend.get("orden_completo") or pend.get("top3", [])
+        if comun.antes_del_sorteo(experimentos.hora_sorteo(pend["fecha"], pend["hora"]),
+                                 pend.get("creado"), pub.get("creado", pend.get("creado"))):
+            puesto = orden.index(IDX[num]) + 1 if IDX[num] in orden else None
+            if puesto is not None:
+                nivel = next((k for k in (1, 3, 5, 15) if puesto <= k), None)
+                estado_txt = f"¡ACIERTO Top-{nivel}!" if nivel else "fuera del Top-15"
+                estado_txt += f" · puesto {puesto}"
+                clase = "ok" if nivel else "no"
+            else:
+                estado_txt = "sin orden completo"
     try:
         with open(HIST, "a", encoding="utf-8") as fh:
             fh.write(f"{e['pf']} {e['ph']} {num}\n")
@@ -1537,7 +1575,11 @@ def registrar(num):
                 f"reintenta. Si persiste, el contenedor está sin escritura.", "bad")
     reanudar_suspendidos(d)
     _, cerradas = resolver_tripletas(d, cargar())
-    log_guardar(d)
+    try:
+        log_guardar(d)
+    except OSError as ex:
+        print(f"[registro] resultado guardado, bitácora pendiente: {ex!r}", file=sys.stderr, flush=True)
+        return ("Resultado guardado. No lo repitas. La bitácora se conciliará en la próxima lectura.", "no")
     texto = f'{HORAS[e["ph"]]} → <b>{num} {ANIM[num].title()}</b> · {estado_txt}'
     for t in cerradas:
         gan = sum(t["aciertos"])

@@ -13,7 +13,7 @@ import os
 import sys
 from datetime import datetime
 
-from comun import IDX, K, PAGO, POS
+from comun import IDX, K, PAGO, POS, marca_caracas
 
 HERR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "herramientas")
 
@@ -393,7 +393,8 @@ def pron_del_dia(base, fecha, ahora=None):
     ok = {}
     for f in _modulo_ag13().FUENTES:
         v = meta.get(f + "_datos") or {}
-        if v.get("ok") and str(v.get("cuando", "")) < fecha + _ANTES_DEL_PRIMER_SORTEO:
+        marca = marca_caracas(v.get("cuando"))
+        if v.get("ok") and marca and marca.date().isoformat() == fecha and marca.hour < 8:
             ok[f] = True
     if len(ok) < len(_modulo_ag13().FUENTES) and ahora < fecha + _FIN_VENTANA_PRON:
         return None
@@ -606,17 +607,18 @@ SOMBRA_AG12_N_DECIDE = 931              # PREREGISTRO ag12_top15, anexo 2026-09-
 SOMBRA_AG12_N_MAX = 3500                # si a 931 no concluye: seguir hasta aquí (efecto esperado <= +10 mbits)
 
 
-def decision_sombra(res, fichas):
+def decision_sombra(res, fichas, rd=None):
     """Lo que pide el criterio de ag12 y el marcador no daba: IC 90 % por jornadas de Δ(ag12 − ensamble)
     en mbits y en Top-5 escalonado (pp por ficha), crudo y con la regla de cambio RD (lo que se juega).
     Solo lectura: no altera nada guardado."""
-    try:
-        rd = _rd_por_slot()
-    except Exception:  # noqa: BLE001
-        rd = {}
+    if rd is None:
+        try:
+            rd = _rd_por_slot()
+        except Exception:  # noqa: BLE001
+            rd = {}
     sf = sum(fichas)
     dm, dt, dtr = [], [], []
-    for r in res:
+    for r in sorted(res, key=lambda r: (r["fecha"], r["hora"])):
         s = r.get("sombra"); sc = r.get("scores_sin_8am") or r.get("scores")
         if not s or "ag12" not in s or r["fecha"] < SOMBRA_DESDE or not sc:
             continue
@@ -634,7 +636,11 @@ def decision_sombra(res, fichas):
         dt.append((f, netos[2] - netos[0]))             # ag12 − ensamble, sin regla
         dtr.append((f, netos[3] - netos[1]))            # ag12 − ensamble, ambos con la regla RD
     n = len(dm)
-    return {"desde": SOMBRA_DESDE, "n": n, "decide_con": SOMBRA_AG12_N_DECIDE, "hasta_si_no_concluye": SOMBRA_AG12_N_MAX,
+    corte = SOMBRA_AG12_N_DECIDE
+    primera = None if n < corte else {
+        "mbits": ic90_jornadas(dm[:corte]), "top5_sin_regla": ic90_jornadas(dt[:corte]),
+        "top5_con_regla": ic90_jornadas(dtr[:corte])}
+    return {"desde": SOMBRA_DESDE, "n": n, "decide_con": corte, "primer_corte": primera, "hasta_si_no_concluye": SOMBRA_AG12_N_MAX,
             "mbits_ag12_menos_ensamble": ic90_jornadas(dm),
             "top5_pp_ficha_sin_regla": ic90_jornadas(dt),
             "top5_pp_ficha_con_regla_rd": ic90_jornadas(dtr),
@@ -642,13 +648,14 @@ def decision_sombra(res, fichas):
                      "ver PREREGISTRO ag12_top15 (anexo 2026-10-07)"}
 
 
-def marcador_sombra(res, fichas):
+def marcador_sombra(res, fichas, rd=None):
     """Ensamble, ag12 y ag12+RD sobre los MISMOS sorteos resueltos (desde SOMBRA_DESDE).
     Aparte, desde SOMBRA_EXP_DESDE: ensamble, ag12_rd y los dos con la corrección por exposición."""
-    try:
-        rd = _rd_por_slot()
-    except Exception:  # noqa: BLE001
-        rd = {}
+    if rd is None:
+        try:
+            rd = _rd_por_slot()
+        except Exception:  # noqa: BLE001
+            rd = {}
     nombres = ("ensamble", "ag12", "ag12_rd")
     m = {k: dict(n=0, top3=0, top5=0, top15=0, mbits=0.0, t5_neto=0.0) for k in nombres}
     nexp = ("ensamble", "ag12_rd", "ensamble_exp", "ag12_rd_exp")
