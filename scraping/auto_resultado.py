@@ -24,6 +24,10 @@ copia con retraso; el original no.
 Orden estricto: los sorteos se anotan del mas viejo al mas nuevo y solo si el
 servidor espera exactamente ese slot; servidor.registrar() siempre llena el
 primer hueco, asi que saltarse uno pondria el animal en la hora equivocada.
+La unica excepcion son dias completos SIN sorteos (25-dic, 1-ene, feriados):
+solo si la oficial responde bien con 0 sorteos y hay resultados en una fecha
+posterior, se marca el dia en servidor LOG y se salta entero, sin inventar
+resultados ni correr el historial.
 
 Uso:
   python scraping/auto_resultado.py            # una pasada (la usa el planificador)
@@ -60,6 +64,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 POS = ["0", "00"] + [str(i) for i in range(1, 37)]
 IDX = {p: i for i, p in enumerate(POS)}
+# La oficial respondió bien (no None) con 0 sorteos en ese día: feriado, no retraso.
+SIN_SORTEOS = object()
 
 # animales tal como los escribe tuazar (mayusculas, sin acentos) -> codigo POS.
 # El nombre manda sobre el numero: es lo unico que distingue "0" DELFIN de
@@ -213,6 +219,28 @@ def lunes(d):
     return d - timedelta(days=d.weekday())
 
 
+def _dia_sin_sorteos(f, hoy, cache_oficial):
+    """Confirma que un día pasado no tuvo sorteos, no que la fuente falló.
+
+    Exige dos condiciones: la oficial respondió bien con 0 sorteos para `f`, y
+    hay resultados publicados en algún día posterior (hasta hoy). Así un corte
+    de la fuente o un retraso nunca se confunde con feriado.
+    """
+    if f >= hoy:
+        return False                       # hoy todavía puede publicar
+    dia = (date.fromisoformat(f) + timedelta(days=1)).isoformat()
+    while dia <= hoy:
+        if dia not in cache_oficial:
+            cache_oficial[dia] = fuente_oficial.resultados(dia)
+        ofi = cache_oficial[dia]
+        if ofi:                            # la fuente está viva y publica días posteriores
+            return True
+        if ofi is None:                    # la fuente falló: no concluir nada
+            return False
+        dia = (date.fromisoformat(dia) + timedelta(days=1)).isoformat()
+    return False
+
+
 def slots_pendientes(servidor, ahora=None):
     """Slots (fecha ISO, h) que faltan por anotar, del mas viejo al mas nuevo.
 
@@ -258,6 +286,8 @@ def una_pasada(demo=False):
         if f not in cache_oficial:
             cache_oficial[f] = fuente_oficial.resultados(f)
         ofi = cache_oficial[f]
+        if ofi == {} and _dia_sin_sorteos(f, hoy, cache_oficial):
+            return SIN_SORTEOS
         if ofi:
             r = ofi.get((f, h))
             if r is not None:
@@ -282,8 +312,17 @@ def una_pasada(demo=False):
         return r
 
     anotados = 0
+    saltado = None
     for f, h in pend:
+        if saltado and f == saltado:
+            continue                       # ya se saltó ese día entero
         r = buscar(f, h)
+        if r is SIN_SORTEOS:
+            if not demo:
+                servidor.marcar_dia_sin_sorteos(f)
+            log("DÍA SIN SORTEOS %s: confirmado por la oficial, se salta sin escribir resultados" % f)
+            saltado = f
+            continue                       # no romper: seguir recuperando los días posteriores
         if r is None:
             log("%s %s todavia no esta publicado; se reintenta luego" % (f, HORAS[h]))
             break          # nunca saltarse un slot: se anotaria en la hora equivocada
