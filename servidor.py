@@ -95,9 +95,51 @@ def hazard(seq):
         last[v] = t
     return [hit[i]/tot[i] if tot[i] >= 30 else P0 for i in range(nb)]
 
-def siguiente(f, h):
-    if h < 11: return f, h + 1
-    return (date.fromisoformat(f) + timedelta(days=1)).isoformat(), 0
+def dias_sin_sorteos():
+    """Fechas ISO en que la oficial confirmó 0 sorteos (25-dic, 1-ene, feriados).
+
+    Se guardan en LOG, junto a los registros, para sobrevivir reinicios sin
+    crear archivos nuevos en el volumen de Railway.
+    """
+    try:
+        return set(log_cargar().get("dias_sin_sorteos") or [])
+    except Exception:  # noqa: BLE001
+        return set()
+
+def siguiente(f, h, sin_sorteos=None):
+    """Siguiente sorteo, saltando fechas confirmadas sin sorteos."""
+    sin = dias_sin_sorteos() if sin_sorteos is None else sin_sorteos
+    if f in sin:                       # defensa: nunca devolver un hueco de un día vacío
+        f = (date.fromisoformat(f) + timedelta(days=1)).isoformat()
+        while f in sin:
+            f = (date.fromisoformat(f) + timedelta(days=1)).isoformat()
+        return f, 0
+    if h < 11:
+        nf, nh = f, h + 1
+    else:
+        nf, nh = (date.fromisoformat(f) + timedelta(days=1)).isoformat(), 0
+    if nf in sin:                      # saltar el día sin sorteos entero, entrar por el 8:00 AM siguiente
+        nf = (date.fromisoformat(nf) + timedelta(days=1)).isoformat()
+        while nf in sin:
+            nf = (date.fromisoformat(nf) + timedelta(days=1)).isoformat()
+        return nf, 0
+    return nf, nh
+
+def marcar_dia_sin_sorteos(fecha):
+    """Registra un día sin sorteos y anula los pronósticos pendientes de ese día."""
+    d = log_cargar()
+    dias = set(d.get("dias_sin_sorteos") or [])
+    pendientes = [r for r in d["registros"] if vigente(r) and not suspendido(r)
+                  and r.get("salio") is None and r["fecha"] == fecha]
+    if fecha in dias and not pendientes:
+        return False
+    dias.add(fecha)
+    d["dias_sin_sorteos"] = sorted(dias)
+    for r in pendientes:
+        r["anulado"] = {"cuando": ahora(), "motivo": "día sin sorteos"}
+    log_guardar(d)
+    AUTO["seq"] += 1                   # recargar la página aunque no se anotara ningún número
+    return True
 
 def estado(filas):
     """Modelo antiguo (tramos de retraso) + datos del próximo sorteo."""
@@ -119,6 +161,7 @@ def log_cargar():
     else:
         d = {"registros": []}
     d.setdefault("registros", []); d.setdefault("tripletas", []); d.setdefault("sorteos_conocidos", [])
+    d.setdefault("dias_sin_sorteos", [])
     return d
 
 def log_guardar(d):
@@ -691,6 +734,7 @@ def auto_pasada():
             if auto_pausado():
                 AUTO["mensaje"] = "en pausa tras deshacer"
                 return 0
+            seq_antes = AUTO["seq"]
             n = auto_resultado.una_pasada()
             try:                          # reintento si al arrancar quedó pospuesto
                 agregar_faltantes()
@@ -699,8 +743,9 @@ def auto_pasada():
         AUTO["anotados"] = n
         AUTO["mensaje"] = (f"{n} resultado{'s' if n != 1 else ''} anotado"
                            f"{'s' if n != 1 else ''}") if n else "sin novedad"
-        if n:
-            AUTO["seq"] += 1          # dispara la recarga de la página abierta
+        if n or AUTO["seq"] != seq_antes:
+            if AUTO["seq"] == seq_antes:
+                AUTO["seq"] += 1      # dispara la recarga de la página abierta
     except Exception as ex:  # noqa: BLE001
         AUTO["mensaje"] = f"no se pudo consultar la fuente ({type(ex).__name__})"
         print(f"[auto] {ahora()} fallo: {ex!r}", file=sys.stderr, flush=True)
@@ -1207,6 +1252,11 @@ def preparar():
     """
     filas = cargar(); e = estado(filas)
     d = log_cargar()
+    for fecha in dias_sin_sorteos():
+        if any(vigente(r) and not suspendido(r) and r.get("salio") is None and r["fecha"] == fecha
+               for r in d["registros"]):
+            marcar_dia_sin_sorteos(fecha)   # anula el pendiente con motivo «día sin sorteos»
+            d = log_cargar()
     cambio, _ = resolver_tripletas(d, filas)
     cambio = conciliar_pendientes(d, filas) or cambio
     calculando = False; info = {}; aviso_modelo = ""; modelo = "hazard_actual"
