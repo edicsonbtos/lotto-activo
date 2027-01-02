@@ -162,3 +162,39 @@ def test_preparar_congela_el_26_con_los_resultados_del_24(entorno, monkeypatch):
     assert d["registros"][0].get("anulado", {}).get("motivo") == "día sin sorteos"
     nuevos = [r for r in d["registros"] if not r.get("anulado")]
     assert len(nuevos) == 1 and (nuevos[0]["fecha"], nuevos[0]["hora"]) == ("2026-12-26", 0)
+
+
+def _reloj(dia, hora):
+    class R(_RelojCaracas):
+        @staticmethod
+        def now(tz=None):
+            return _REAL_DATETIME(2026, 12, dia, hora, 0, tzinfo=ar.CARACAS)
+    return R
+
+
+@pytest.mark.parametrize("dia,hora,marca", [(25, 19, False), (25, 20, True), (26, 7, True)])
+def test_feriado_se_cierra_sin_esperar_resultados_posteriores(entorno, monkeypatch, dia, hora, marca):
+    """A tiempo para congelar las 8:00 AM del día siguiente."""
+    hist, _ = entorno
+    antes = hist.read_text(encoding="utf-8")
+    dia24 = {("2026-12-24", h): (str(h + 1), "Animal") for h in range(12)}
+    monkeypatch.setattr(ar, "datetime", _reloj(dia, hora))
+    monkeypatch.setattr(ar.fuente_oficial, "resultados", _oficial({"2026-12-24": dia24}))
+
+    assert ar.una_pasada() == 0
+    assert ("2026-12-25" in s.dias_sin_sorteos()) is marca
+    assert hist.read_text(encoding="utf-8") == antes
+    e = s.estado(s.cargar())
+    assert (e["pf"], e["ph"]) == (("2026-12-26" if marca else "2026-12-25"), 0)
+
+
+def test_quita_la_marca_si_la_oficial_publica_despues(entorno, monkeypatch):
+    hist, log = entorno
+    d = s.log_cargar()
+    d["dias_sin_sorteos"] = ["2026-12-25"]
+    s.log_guardar(d)
+    dia25 = {("2026-12-25", h): (str(h + 1), "Animal") for h in range(12)}
+    monkeypatch.setattr(ar.fuente_oficial, "resultados", _oficial({"2026-12-25": dia25}))
+
+    assert ar.una_pasada() == 12
+    assert "2026-12-25" not in s.dias_sin_sorteos()

@@ -141,6 +141,12 @@ def marcar_dia_sin_sorteos(fecha):
     AUTO["seq"] += 1                   # recargar la página aunque no se anotara ningún número
     return True
 
+def desmarcar_dia_sin_sorteos(fecha):
+    d = log_cargar()
+    d["dias_sin_sorteos"] = sorted(set(d["dias_sin_sorteos"]) - {fecha})
+    log_guardar(d)
+    AUTO["seq"] += 1
+
 def estado(filas):
     """Modelo antiguo (tramos de retraso) + datos del próximo sorteo."""
     seq = [v for _, _, v in filas]
@@ -717,9 +723,12 @@ def auto_pausado(t=None):
     return hasta is not None and (t or datetime.now()) < hasta
 
 def _auto_hora_util(t=None):
-    """True entre las 8:05 y las 20:30 de Caracas (jornada + margen)."""
+    """True entre las 7:00 y las 20:59 de Caracas (jornada + margen).
+
+    Empieza antes del primer sorteo para cerrar un feriado de la víspera y
+    congelar a tiempo el pronóstico de las 8:00."""
     t = t or datetime.now()
-    return (8, 5) <= (t.hour, t.minute) and t.hour < 21
+    return 7 <= t.hour < 21
 
 def auto_pasada():
     """Una consulta a la fuente. Devuelve cuantos resultados se anotaron."""
@@ -1155,7 +1164,7 @@ def html_calendario_8am(d, mes=None):
     resultados = {r["fecha"]: (p, r.get("origen", "")) for r in d["registros"]
                   if r["hora"] == 0 and resuelto_previo(r) and (p := puesto_ganador(r)) is not None}
     return comun.calendario_aciertos(resultados, mes, juego="Lotto Activo", hora="8:00 AM",
-                                    tab="la", id_="calendario")
+                                    tab="la", id_="calendario", sin_sorteo=dias_sin_sorteos())
 
 # Salud del modelo (2026-10-04, investigacion/2026-10-04/rondas_top_n/r6.py).
 # Tasas de referencia = lo que cada jugada acertó en el tramo de prueba
