@@ -59,6 +59,9 @@ HORAS = ["8:00 AM", "9:00 AM", "10:00 AM", "11:00 AM", "12:00 PM", "1:00 PM",
 # consulta a partir de ahi y se reintenta en cada pasada hasta que aparezca.
 ESPERA_TRAS_SORTEO = 10 * 60
 MAX_POR_PASADA = 60            # tope de sorteos a recuperar de una sola vez
+# Desde esta hora de Caracas, un día sin NINGÚN sorteo publicado (el último es
+# a las 7 PM) se da por feriado y se pasa al día siguiente.
+HORA_CIERRE_DIA = 20
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
 
@@ -220,13 +223,15 @@ def lunes(d):
 
 
 def _dia_sin_sorteos(f, hoy, cache_oficial):
-    """Confirma que un día pasado no tuvo sorteos, no que la fuente falló.
+    """Confirma que un día no tuvo sorteos, no que la fuente falló.
 
-    Exige dos condiciones: la oficial respondió bien con 0 sorteos para `f`, y
-    hay resultados publicados en algún día posterior (hasta hoy). Así un corte
-    de la fuente o un retraso nunca se confunde con feriado.
+    Quien llama ya vio que la oficial respondió bien con 0 sorteos para `f`.
+    Además exige que la jornada haya terminado (día pasado, u hoy desde las
+    HORA_CIERRE_DIA) y que la fuente esté viva: publica algún día posterior o,
+    si todavía no hay ninguno, alguno de los 7 anteriores. Esperar al día
+    siguiente dejaba sin pronóstico el sorteo de las 8:00 AM.
     """
-    if f >= hoy:
+    if f > hoy or (f == hoy and datetime.now(CARACAS).hour < HORA_CIERRE_DIA):
         return False                       # hoy todavía puede publicar
     dia = (date.fromisoformat(f) + timedelta(days=1)).isoformat()
     while dia <= hoy:
@@ -238,7 +243,28 @@ def _dia_sin_sorteos(f, hoy, cache_oficial):
         if ofi is None:                    # la fuente falló: no concluir nada
             return False
         dia = (date.fromisoformat(dia) + timedelta(days=1)).isoformat()
+    for atras in range(1, 8):
+        dia = (date.fromisoformat(f) - timedelta(days=atras)).isoformat()
+        if dia not in cache_oficial:
+            cache_oficial[dia] = fuente_oficial.resultados(dia)
+        ofi = cache_oficial[dia]
+        if ofi is None:
+            return False
+        if ofi:
+            return True
     return False
+
+
+def revisar_marcados(servidor):
+    """Quita la marca de «sin sorteos» si la oficial terminó publicando ese día.
+
+    Solo mientras no haya resultados anotados después: así el orden no se rompe.
+    """
+    ultimo = servidor.cargar()[-1][0]
+    for f in sorted(servidor.dias_sin_sorteos()):
+        if f > ultimo and fuente_oficial.resultados(f):
+            servidor.desmarcar_dia_sin_sorteos(f)
+            log("DÍA %s: la oficial sí publicó sorteos, se quita la marca" % f)
 
 
 def slots_pendientes(servidor, ahora=None):
@@ -264,6 +290,8 @@ def slots_pendientes(servidor, ahora=None):
 def una_pasada(demo=False):
     """Busca los resultados que faltan y los anota en orden. Devuelve cuantos."""
     servidor = servidor_vivo()
+    if not demo:
+        revisar_marcados(servidor)
     pend = slots_pendientes(servidor)
     if not pend:
         log("al dia: no falta ningun resultado")

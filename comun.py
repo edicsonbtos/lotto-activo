@@ -70,7 +70,7 @@ def panel_horas(pares, minuto):
                f'<th>Top 15</th></tr></thead><tbody>{filas}</tbody></table></div>')
 
 
-def calendario_aciertos(resultados, mes, *, juego, hora, tab, id_):
+def calendario_aciertos(resultados, mes, *, juego, hora, tab, id_, sin_sorteo=()):
     """resultados indexa por fecha el puesto del ganador y su procedencia."""
     hoy = hoy_caracas()
     try:
@@ -91,7 +91,7 @@ def calendario_aciertos(resultados, mes, *, juego, hora, tab, id_):
                 continue
             fecha = primer_dia.replace(day=dia).isoformat()
             puesto, origen = resultados.get(fecha, (None, ""))
-            clase, detalle = "cal-dia", "Sin datos"
+            clase, detalle = "cal-dia", "Sin sorteo" if fecha in sin_sorteo else "Sin datos"
             if puesto is not None:
                 clase += " cal-acierto" if puesto <= 5 else " cal-top15" if puesto <= 15 else " cal-fallo"
                 detalle = f"{puesto}º puesto"
